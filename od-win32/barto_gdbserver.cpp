@@ -267,6 +267,7 @@ namespace barto_gdbserver {
 
 	static void side_channel_start();
 	static void side_channel_close();
+	static void gdb_refresh_custom_regs();
 
 	// Log file for debugging (writable via monitor logfile command)
 	static FILE* log_file = nullptr;
@@ -871,6 +872,10 @@ namespace barto_gdbserver {
 		return ret;
 	}
 
+	static bool gdb_custom_snapshot_valid = false;
+	static uae_u8 gdb_custom_snapshot[4 + 256 * 2 + 4];
+	static size_t gdb_custom_snapshot_len = 0;
+
 	static bool gdb_try_read_byte(uaecptr adr, uae_u8& value) {
 		if (debug_safe_addr(adr, 1)) {
 			addrbank* ad = &get_mem_bank(adr);
@@ -900,20 +905,25 @@ namespace barto_gdbserver {
 			}
 		}
 
+		// Instantanea de registros custom bajo demanda (gdb_refresh_custom_regs): el stub la
+		// refresca al empezar cada lectura `m`/`mem`, en vez de congelar el primer snapshot.
 		if ((adr >= 0xdff000) && (adr < 0xdff1fe)) {
-			static uae_u8* custom_data = nullptr;
-			static size_t custom_save_length = 0;
-			if (custom_data == nullptr) {
-				custom_data = save_custom(&custom_save_length, 0, 1);
-			}
+			if (!gdb_custom_snapshot_valid)
+				gdb_refresh_custom_regs();
 			int idx = (adr & 0x1ff) + 4;
-			if ((idx > 0) && (idx < custom_save_length)) {
-				value = custom_data[idx];
+			if ((idx > 0) && ((size_t)idx < gdb_custom_snapshot_len)) {
+				value = gdb_custom_snapshot[idx];
 				return true;
 			}
 		}
 
 		return false;
+	}
+
+	static void gdb_refresh_custom_regs() {
+		gdb_custom_snapshot_len = 0;
+		save_custom(&gdb_custom_snapshot_len, gdb_custom_snapshot, 1);
+		gdb_custom_snapshot_valid = true;
 	}
 
 	static void append_mem_bank_info(std::string& output, const char* label, const addrbank& bank) {
@@ -1650,6 +1660,7 @@ namespace barto_gdbserver {
 	static std::string side_channel_hex_memory(uaecptr address, int length) {
 		std::string hexdata;
 		hexdata.reserve((size_t)length * 2);
+		gdb_custom_snapshot_valid = false;
 		for(int i = 0; i < length; i++) {
 			uae_u8 value = 0;
 			if(!gdb_try_read_byte(address + i, value))
@@ -1660,12 +1671,24 @@ namespace barto_gdbserver {
 	}
 
 	static bool side_channel_write_bytes(uaecptr address, const std::vector<uae_u8>& bytes) {
-		for(size_t i = 0; i < bytes.size(); i++) {
+		// Registros custom de 16 bits: escribir por palabras (wput). `bput` en el banco custom
+		// replica el byte recibido (custom_bput) y corrompe el valor de una palabra.
+		const bool custom = (address >= 0xdff000) && (address + bytes.size() <= 0xdff200) &&
+				    ((address & 1u) == 0u) && ((bytes.size() & 1u) == 0u);
+		for(size_t i = 0; i < bytes.size();) {
 			addrbank* ad = &get_mem_bank(address + (uaecptr)i);
 			if(!ad)
 				return false;
-			ad->bput(address + (uaecptr)i, bytes[i]);
+			if(custom) {
+				uae_u16 w = (uae_u16)((bytes[i] << 8) | bytes[i + 1]);
+				ad->wput(address + (uaecptr)i, w);
+				i += 2;
+			} else {
+				ad->bput(address + (uaecptr)i, bytes[i]);
+				++i;
+			}
 		}
+		gdb_custom_snapshot_valid = false;
 		return true;
 	}
 
@@ -4884,6 +4907,7 @@ namespace barto_gdbserver {
 										uaecptr adr = strtoul(request.data() + strlen("m"), nullptr, 16);
 										int len = strtoul(request.data() + comma + 1, nullptr, 16);
 										barto_log("GDBSERVER: want 0x%x bytes at 0x%x\n", len, adr);
+										gdb_custom_snapshot_valid = false;
 										while(len-- > 0) {
 											uae_u8 data = 0;
 											if(!gdb_try_read_byte(adr, data)) {
